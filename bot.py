@@ -27,7 +27,10 @@ WELCOME_INVITE_URL = os.getenv("WELCOME_INVITE_URL", "https://discord.gg/xhBrAxS
 
 INFO_CHANNELS = ["🕊️・clan-relations", "🏛️・clan-history", "🏆・ranks-info"]
 REQUEST_COOLDOWN = 600  # seconds before someone can send another request
-COLOR = discord.Color(0x2B2D31)
+
+BLUE = discord.Color(0x4F7CC4)
+GREEN = discord.Color(0x4E9F6D)
+GREY = discord.Color(0x4E5058)
 
 # ---------- bot setup ----------
 intents = discord.Intents.default()
@@ -83,6 +86,15 @@ for col, col_type in [
 ]:
     if col not in existing_cols:
         db.execute(f"ALTER TABLE verifications ADD COLUMN {col} {col_type}")
+db.execute(
+    """CREATE TABLE IF NOT EXISTS join_panels (
+        guild_id   INTEGER,
+        user_id    INTEGER,
+        channel_id INTEGER,
+        message_id INTEGER,
+        PRIMARY KEY (guild_id, user_id)
+    )"""
+)
 db.commit()
 
 
@@ -149,12 +161,30 @@ def find_role(guild: discord.Guild, name: str):
     return discord.utils.find(lambda r: clean_name(r.name) == wanted, guild.roles)
 
 
-def get_recruiters(guild: discord.Guild) -> list[discord.Member]:
+def get_recruiters_all(guild: discord.Guild) -> list[discord.Member]:
     role = find_role(guild, RECRUITER_ROLE_NAME)
-    if not role:
-        return []
-    members = sorted((m for m in role.members if not m.bot), key=lambda m: m.display_name.lower())
+    return [m for m in role.members if not m.bot] if role else []
+
+
+def get_recruiters(guild: discord.Guild) -> list[discord.Member]:
+    members = sorted(get_recruiters_all(guild), key=lambda m: m.display_name.lower())
     return members[:25]  # discord dropdown limit
+
+
+def make_nick(ign: str, region: str) -> str:
+    """'IGN | REGION', trimmed to discord's 32 char nickname limit."""
+    suffix = f" | {region.strip().upper()}"
+    ign = " ".join(ign.split())
+    return (ign[: max(1, 32 - len(suffix))] + suffix)[:32]
+
+
+def note_embed(text: str, title: str | None = None, color: discord.Color = BLUE) -> discord.Embed:
+    return discord.Embed(title=title, description=text, color=color)
+
+
+def get_verify_channel(guild: discord.Guild):
+    channel = guild.get_channel(VERIFY_CHANNEL_ID) or find_channel(guild, VERIFY_CHANNEL_NAME)
+    return channel if isinstance(channel, discord.TextChannel) else None
 
 
 async def get_welcome_channel(guild: discord.Guild):
@@ -166,33 +196,78 @@ async def get_welcome_channel(guild: discord.Guild):
     if match:
         try:
             for invite in await guild.invites():
-                if invite.code == match.group(1) and isinstance(invite.channel, discord.abc.GuildChannel):
+                if invite.code == match.group(1) and invite.channel:
                     channel = guild.get_channel(invite.channel.id)
                     if isinstance(channel, discord.TextChannel):
                         return channel
-        except discord.Forbidden:
+        except discord.HTTPException:
             pass
     return guild.system_channel
 
 
+def panel_embed(guild: discord.Guild, member: discord.Member | None = None) -> discord.Embed:
+    who = f"{member.mention}, to" if member else "To"
+    embed = discord.Embed(
+        description=(
+            f"**Welcome to {guild.name}!**\n\n"
+            f"{who} get verified click **Start Verification** below.\n\n"
+            "You'll fill in your Minecraft IGN, region and tier, "
+            "then pick the member who recruited you."
+        ),
+        color=BLUE,
+        timestamp=discord.utils.utcnow(),
+    )
+    if member:
+        embed.set_thumbnail(url=member.display_avatar.url)
+    elif guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
+    return embed
+
+
 async def post_welcome(member: discord.Member, recruiter: discord.Member) -> bool:
-    channel = await get_welcome_channel(member.guild)
+    guild = member.guild
+    channel = await get_welcome_channel(guild)
     if not channel:
         return False
+
     links = []
     for name in INFO_CHANNELS:
-        found = find_channel(member.guild, name)
+        found = find_channel(guild, name)
         links.append(found.mention if found else f"#{name}")
-    text = (
-        f"welcome {member.mention}, you're now **{ROOKIE_ROLE_NAME}**.\n\n"
-        + "\n".join(links)
-        + f"\n\n-# recruited by {recruiter.display_name}"
+
+    embed = discord.Embed(
+        description=f"**Welcome to {guild.name}, {member.display_name}!**\nYou're now **{ROOKIE_ROLE_NAME}**.",
+        color=BLUE,
+        timestamp=discord.utils.utcnow(),
     )
+    embed.add_field(name="Start here", value="\n".join(links), inline=False)
+    embed.add_field(name="Recruited by", value=recruiter.mention, inline=False)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
     try:
-        await channel.send(text)
+        await channel.send(member.mention, embed=embed)
     except discord.HTTPException:
         return False
     return True
+
+
+async def delete_join_panel(guild: discord.Guild, user_id: int):
+    """Remove someone's join ping so the verify channel doesn't pile up."""
+    row = db.execute(
+        "SELECT channel_id, message_id FROM join_panels WHERE guild_id = ? AND user_id = ?",
+        (guild.id, user_id),
+    ).fetchone()
+    if not row:
+        return
+    db.execute("DELETE FROM join_panels WHERE guild_id = ? AND user_id = ?", (guild.id, user_id))
+    db.commit()
+    channel = guild.get_channel(row[0])
+    if channel:
+        try:
+            await channel.get_partial_message(row[1]).delete()
+        except discord.HTTPException:
+            pass
 
 
 # ---------- recruiter review (buttons in DM) ----------
@@ -220,33 +295,43 @@ class ReviewButton(
         await interaction.response.defer()
         key = (self.guild_id, self.user_id, interaction.user.id)
 
-        async def close(note: str):
-            await interaction.edit_original_response(
-                content=f"{interaction.message.content}\n\n-# {note}", view=None
-            )
+        async def close(note: str, color: discord.Color = GREY):
+            old = interaction.message.embeds[0] if interaction.message.embeds else None
+            embed = old.copy() if old else discord.Embed()
+            embed.color = color
+            embed.set_footer(text=note)
+            await interaction.edit_original_response(embed=embed, view=None)
 
         if self.action == "ignore":
             done = set_status(*key, "pending", "ignored")
-            return await close("ignored." if done else "this request is no longer active.")
+            return await close("ignored" if done else "this request is no longer active")
 
         guild = bot.get_guild(self.guild_id)
         if not guild:
-            return await close("i'm not in that server anymore.")
+            return await close("i'm not in that server anymore")
 
         recruiter = guild.get_member(interaction.user.id)
         if not recruiter or recruiter not in get_recruiters_all(guild):
-            return await close("you no longer have the recruiter role.")
+            return await close("you no longer have the recruiter role")
 
         member = guild.get_member(self.user_id)
         if not member:
-            return await close("they left the server.")
+            return await close("they left the server")
 
         role = find_role(guild, ROOKIE_ROLE_NAME)
         if not role:
             return await interaction.followup.send(f"role **{ROOKIE_ROLE_NAME}** not found. tell an admin.")
 
+        row = db.execute(
+            "SELECT ign, region FROM verifications WHERE guild_id = ? AND user_id = ?",
+            (self.guild_id, self.user_id),
+        ).fetchone()
+        if not row:
+            return await close("this request is no longer active")
+        ign, region = row
+
         if not set_status(*key, "pending", "verified"):
-            return await close("this request is no longer active.")
+            return await close("this request is no longer active")
 
         try:
             await member.add_roles(role, reason=f"verified by {recruiter}")
@@ -256,18 +341,29 @@ class ReviewButton(
                 "couldn't give the role. ask an admin to move the bot's role above it, then press verify again."
             )
 
+        # nickname: IGN | REGION
+        nick_failed = False
+        try:
+            await member.edit(nick=make_nick(ign, region), reason=f"verified by {recruiter}")
+        except discord.HTTPException:
+            nick_failed = True
+
+        await delete_join_panel(guild, member.id)
         posted = await post_welcome(member, recruiter)
-        await close("verified." if posted else "verified. (welcome message couldn't be posted)")
+
+        notes = ["verified"]
+        if nick_failed:
+            notes.append("couldn't set nickname")
+        if not posted:
+            notes.append("couldn't post welcome")
+        await close(" · ".join(notes), GREEN)
 
         try:
-            await member.send(f"you've been verified in **{guild.name}**.")
+            await member.send(
+                embed=note_embed(f"You've been verified in **{guild.name}**. Welcome!", color=GREEN)
+            )
         except discord.HTTPException:
             pass
-
-
-def get_recruiters_all(guild: discord.Guild) -> list[discord.Member]:
-    role = find_role(guild, RECRUITER_ROLE_NAME)
-    return role.members if role else []
 
 
 # ---------- intake ----------
@@ -283,49 +379,55 @@ class RecruiterSelect(discord.ui.Select):
         await interaction.response.defer()
         guild, user = interaction.guild, interaction.user
 
-        async def reply(text: str, keep_menu: bool = False):
-            await interaction.edit_original_response(content=text, view=self.view if keep_menu else None)
+        async def reply(text: str, keep_menu: bool = False, color: discord.Color = BLUE):
+            await interaction.edit_original_response(
+                embed=note_embed(text, color=color), view=self.view if keep_menu else None
+            )
 
         row = db.execute(
             "SELECT status, requested_at FROM verifications WHERE guild_id = ? AND user_id = ?",
             (guild.id, user.id),
         ).fetchone()
         if row and row[0] in ("pending", "ignored") and time.time() - (row[1] or 0) < REQUEST_COOLDOWN:
-            return await reply("you already sent a request. wait a few minutes before trying again.")
+            return await reply("You already sent a request. Wait a few minutes before trying again.", color=GREY)
 
         recruiter = guild.get_member(int(self.values[0]))
         if not recruiter or recruiter not in get_recruiters_all(guild):
-            return await reply("they're not a recruiter anymore. pick someone else.", keep_menu=True)
+            return await reply("They're not a recruiter anymore. Pick someone else.", keep_menu=True, color=GREY)
 
         # save before sending so the buttons work the moment the DM lands
         save_request(guild.id, user.id, recruiter.id, self.intake)
+
+        embed = discord.Embed(title="Verification request", color=BLUE, timestamp=discord.utils.utcnow())
+        embed.description = f"{user.mention} says you recruited them."
+        embed.add_field(name="IGN", value=discord.utils.escape_markdown(self.intake["ign"]))
+        embed.add_field(name="Region", value=discord.utils.escape_markdown(self.intake["region"]))
+        embed.add_field(name="Tier", value=discord.utils.escape_markdown(self.intake["tier"]))
+        embed.set_thumbnail(url=user.display_avatar.url)
+        embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
 
         view = discord.ui.View(timeout=None)
         view.add_item(ReviewButton("verify", guild.id, user.id))
         view.add_item(ReviewButton("ignore", guild.id, user.id))
 
-        details = "\n".join(
-            f"{label}: {discord.utils.escape_markdown(self.intake[key])}"
-            for label, key in (("ign", "ign"), ("region", "region"), ("tier", "tier"))
-        )
         try:
-            await recruiter.send(
-                f"**verification request** · {guild.name}\n"
-                f"{user.mention} ({discord.utils.escape_markdown(user.name)}) says you recruited them.\n\n{details}",
-                view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await recruiter.send(embed=embed, view=view)
         except discord.HTTPException:
             set_status(guild.id, user.id, recruiter.id, "pending", "failed")
             return await reply(
-                "couldn't dm them. ask them to open their dms, or pick someone else.", keep_menu=True
+                "Couldn't DM them. Ask them to open their DMs, or pick someone else.",
+                keep_menu=True,
+                color=GREY,
             )
 
-        await reply(f"sent to {recruiter.display_name}. you'll get the role once they verify you.")
+        await reply(
+            f"Request sent to **{recruiter.display_name}**.\nYou'll get the role once they verify you.",
+            color=GREEN,
+        )
 
 
 class IntakeModal(discord.ui.Modal, title="Verification"):
-    ign = discord.ui.TextInput(label="IGN", max_length=32)
+    ign = discord.ui.TextInput(label="Minecraft IGN", max_length=32)
     region = discord.ui.TextInput(label="Region", placeholder="NA / EU / AS / SA / AU / AF", max_length=24)
     tier = discord.ui.TextInput(label="Tier", placeholder="e.g. HT4, or none", max_length=32)
 
@@ -333,7 +435,7 @@ class IntakeModal(discord.ui.Modal, title="Verification"):
         recruiters = [m for m in get_recruiters(interaction.guild) if m != interaction.user]
         if not recruiters:
             return await interaction.response.send_message(
-                "no recruiters available. message an admin.", ephemeral=True
+                embed=note_embed("No recruiters available. Message an admin.", color=GREY), ephemeral=True
             )
         intake = {
             "ign": self.ign.value.strip(),
@@ -342,20 +444,33 @@ class IntakeModal(discord.ui.Modal, title="Verification"):
         }
         view = discord.ui.View(timeout=240)
         view.add_item(RecruiterSelect(recruiters, intake))
-        await interaction.response.send_message("who recruited you?", view=view, ephemeral=True)
+        await interaction.response.send_message(
+            embed=note_embed(
+                "Select the member who recruited you. They'll get a request to verify you.",
+                title="Who recruited you?",
+            ),
+            view=view,
+            ephemeral=True,
+        )
 
 
 class EntryPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Verify", style=discord.ButtonStyle.secondary, custom_id="clan_entry_panel_btn")
+    @discord.ui.button(
+        label="Start Verification",
+        style=discord.ButtonStyle.primary,
+        custom_id="clan_entry_panel_btn",
+    )
     async def start(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return await interaction.response.send_message("server only.", ephemeral=True)
         role = find_role(interaction.guild, ROOKIE_ROLE_NAME)
         if role and role in interaction.user.roles:
-            return await interaction.response.send_message("you're already verified.", ephemeral=True)
+            return await interaction.response.send_message(
+                embed=note_embed("You're already verified.", color=GREY), ephemeral=True
+            )
         await interaction.response.send_modal(IntakeModal())
 
 
@@ -363,6 +478,34 @@ class EntryPanelView(discord.ui.View):
 @bot.event
 async def on_ready():
     print(f"logged in as {bot.user}")
+
+
+@bot.event
+async def on_member_join(member):
+    if member.bot:
+        return
+    channel = get_verify_channel(member.guild)
+    if not channel:
+        print(f"verify channel not found in {member.guild.name}")
+        return
+    await delete_join_panel(member.guild, member.id)
+    try:
+        message = await channel.send(
+            member.mention, embed=panel_embed(member.guild, member), view=EntryPanelView()
+        )
+    except discord.HTTPException as e:
+        print(f"couldn't post join panel: {e!r}")
+        return
+    db.execute(
+        "INSERT OR REPLACE INTO join_panels VALUES (?, ?, ?, ?)",
+        (member.guild.id, member.id, channel.id, message.id),
+    )
+    db.commit()
+
+
+@bot.event
+async def on_member_remove(member):
+    await delete_join_panel(member.guild, member.id)
 
 
 @bot.event
@@ -419,6 +562,7 @@ async def help(ctx):
         "  ?setupverify       post verify panel\n"
         "  ?dmall <message>\n"
         "  ?dmrole @role <message>\n"
+        "  ?nuke @user [rounds]  ghost ping everywhere\n"
         "```"
     )
 
@@ -428,16 +572,11 @@ async def help(ctx):
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
 async def setupverify(ctx):
-    target = ctx.guild.get_channel(VERIFY_CHANNEL_ID) or find_channel(ctx.guild, VERIFY_CHANNEL_NAME)
-    if not isinstance(target, discord.TextChannel):
+    target = get_verify_channel(ctx.guild)
+    if not target:
         return await ctx.send(f"couldn't find #{VERIFY_CHANNEL_NAME}.")
 
-    embed = discord.Embed(
-        title="verification",
-        description="press verify, answer three questions, pick your recruiter.",
-        color=COLOR,
-    )
-    await target.send(embed=embed, view=EntryPanelView())
+    await target.send(embed=panel_embed(ctx.guild), view=EntryPanelView())
     if target != ctx.channel:
         await ctx.send(f"posted in {target.mention}.")
 
@@ -510,6 +649,69 @@ async def dmall(ctx, *, message: str):
 @commands.has_permissions(administrator=True)
 async def dmrole(ctx, role: discord.Role, *, message: str):
     await run_mass_dm(ctx, role.members, message)
+
+
+# ---------- ghost ping (admin only) ----------
+nuke_running = False
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def nuke(ctx, member: discord.Member, rounds: int = 1):
+    global nuke_running
+
+    if nuke_running:
+        return await ctx.send("a nuke is already running.")
+    if member.bot:
+        return await ctx.send("no.")
+
+    rounds = max(1, min(rounds, 5))
+    me = ctx.guild.me
+    channels = [
+        c for c in ctx.guild.text_channels
+        if c.permissions_for(me).send_messages and c.permissions_for(member).view_channel
+    ]
+    if not channels:
+        return await ctx.send("no channels to hit.")
+
+    await ctx.send(
+        f"{len(channels)} channels x{rounds} on {member.display_name}. "
+        "type `confirm` to send. anything else cancels."
+    )
+
+    def check(m):
+        return m.author == ctx.author and m.channel == ctx.channel
+
+    try:
+        reply = await bot.wait_for("message", check=check, timeout=30)
+    except asyncio.TimeoutError:
+        return await ctx.send("timed out.")
+    if reply.content.strip().lower() != "confirm":
+        return await ctx.send("cancelled.")
+
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+    nuke_running = True
+    hit = 0
+    failed = 0
+    try:
+        for _ in range(rounds):
+            for channel in channels:
+                try:
+                    ping = await channel.send(member.mention)
+                    await ping.delete()
+                    hit += 1
+                except discord.HTTPException:
+                    failed += 1
+                await asyncio.sleep(0.4)
+    finally:
+        nuke_running = False
+
+    await ctx.send(f"done. pinged: {hit}, failed: {failed}.", delete_after=10)
 
 
 # ---------- economy ----------
