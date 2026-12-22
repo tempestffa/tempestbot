@@ -210,9 +210,9 @@ def panel_embed(guild: discord.Guild, member: discord.Member | None = None) -> d
     embed = discord.Embed(
         description=(
             f"**Welcome to {guild.name}!**\n\n"
-            f"{who} get verified click **Start Verification** below.\n\n"
-            "You'll fill in your Minecraft IGN, region and tier, "
-            "then pick the member who recruited you."
+            f"{who} get verified click **Join** below.\n\n"
+            "asnwer the questions, "
+            "then pick the member who recruited you"
         ),
         color=BLUE,
         timestamp=discord.utils.utcnow(),
@@ -459,7 +459,7 @@ class EntryPanelView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Start Verification",
+        label="Join",
         style=discord.ButtonStyle.primary,
         custom_id="clan_entry_panel_btn",
     )
