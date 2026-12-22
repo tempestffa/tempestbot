@@ -4,6 +4,7 @@ import random
 import re
 import sqlite3
 import time
+import traceback
 
 import discord
 from discord.ext import commands
@@ -210,9 +211,9 @@ def panel_embed(guild: discord.Guild, member: discord.Member | None = None) -> d
     embed = discord.Embed(
         description=(
             f"**Welcome to {guild.name}!**\n\n"
-            f"{who} get verified click **Join** below.\n\n"
-            "asnwer the questions, "
-            "then pick the member who recruited you"
+            f"{who} get verified click **Start Verification** below.\n\n"
+            "You'll fill in your Minecraft IGN, region and tier, "
+            "then pick the member who recruited you."
         ),
         color=BLUE,
         timestamp=discord.utils.utcnow(),
@@ -270,6 +271,37 @@ async def delete_join_panel(guild: discord.Guild, user_id: int):
             pass
 
 
+async def grant_verification(guild, member, recruiter, ign, region):
+    """Give the role and set the nickname. Returns (ok, notes). notes say exactly what went wrong."""
+    me = guild.me
+    role = find_role(guild, ROOKIE_ROLE_NAME)
+    if not role:
+        return False, [f"role '{ROOKIE_ROLE_NAME}' doesn't exist (check the name / ROOKIE_ROLE_NAME env var)"]
+    if not me.guild_permissions.manage_roles:
+        return False, ["the bot is missing the Manage Roles permission"]
+    if role >= me.top_role:
+        return False, [f"the bot's highest role must be above '{role.name}' (drag the bot's role up in server settings)"]
+
+    try:
+        await member.add_roles(role, reason=f"verified by {recruiter}")
+    except discord.HTTPException as e:
+        return False, [f"discord refused the role: {e.text}"]
+
+    notes = []
+    if guild.owner_id == member.id:
+        notes.append("couldn't set nickname (server owners can't be renamed by bots)")
+    elif not me.guild_permissions.manage_nicknames:
+        notes.append("couldn't set nickname (bot is missing Manage Nicknames)")
+    elif member.top_role >= me.top_role:
+        notes.append("couldn't set nickname (their top role is above the bot's)")
+    else:
+        try:
+            await member.edit(nick=make_nick(ign, region), reason=f"verified by {recruiter}")
+        except discord.HTTPException as e:
+            notes.append(f"couldn't set nickname ({e.text})")
+    return True, notes
+
+
 # ---------- recruiter review (buttons in DM) ----------
 class ReviewButton(
     discord.ui.DynamicItem[discord.ui.Button],
@@ -318,10 +350,6 @@ class ReviewButton(
         if not member:
             return await close("they left the server")
 
-        role = find_role(guild, ROOKIE_ROLE_NAME)
-        if not role:
-            return await interaction.followup.send(f"role **{ROOKIE_ROLE_NAME}** not found. tell an admin.")
-
         row = db.execute(
             "SELECT ign, region FROM verifications WHERE guild_id = ? AND user_id = ?",
             (self.guild_id, self.user_id),
@@ -334,34 +362,40 @@ class ReviewButton(
             return await close("this request is no longer active")
 
         try:
-            await member.add_roles(role, reason=f"verified by {recruiter}")
-        except discord.HTTPException:
-            set_status(*key, "verified", "pending")  # let them retry
+            ok, problems = await grant_verification(guild, member, recruiter, ign, region)
+        except Exception as e:
+            traceback.print_exc()
+            ok, problems = False, [f"unexpected error: {e!r}"]
+
+        if not ok:
+            set_status(*key, "verified", "pending")  # keep the buttons usable
             return await interaction.followup.send(
-                "couldn't give the role. ask an admin to move the bot's role above it, then press verify again."
+                "couldn't verify: " + "; ".join(problems) + "\nfix that, then press Verify again."
             )
 
-        # nickname: IGN | REGION
-        nick_failed = False
         try:
-            await member.edit(nick=make_nick(ign, region), reason=f"verified by {recruiter}")
-        except discord.HTTPException:
-            nick_failed = True
+            await delete_join_panel(guild, member.id)
+            posted = await post_welcome(member, recruiter)
+        except Exception:
+            traceback.print_exc()
+            posted = False
 
-        await delete_join_panel(guild, member.id)
-        posted = await post_welcome(member, recruiter)
-
-        notes = ["verified"]
-        if nick_failed:
-            notes.append("couldn't set nickname")
+        notes = ["verified"] + problems
         if not posted:
-            notes.append("couldn't post welcome")
+            notes.append("couldn't post welcome message")
         await close(" · ".join(notes), GREEN)
 
         try:
             await member.send(
                 embed=note_embed(f"You've been verified in **{guild.name}**. Welcome!", color=GREEN)
             )
+        except discord.HTTPException:
+            pass
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        traceback.print_exception(type(error), error, error.__traceback__)
+        try:
+            await interaction.followup.send(f"something broke: {error!r}")
         except discord.HTTPException:
             pass
 
@@ -459,7 +493,7 @@ class EntryPanelView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Join",
+        label="Start Verification",
         style=discord.ButtonStyle.primary,
         custom_id="clan_entry_panel_btn",
     )
@@ -478,6 +512,7 @@ class EntryPanelView(discord.ui.View):
 @bot.event
 async def on_ready():
     print(f"logged in as {bot.user}")
+    print(f"using rookie role name: {ROOKIE_ROLE_NAME!r} | recruiter role name: {RECRUITER_ROLE_NAME!r}")
 
 
 @bot.event
@@ -560,6 +595,7 @@ async def help(ctx):
         "\n"
         "admin\n"
         "  ?setupverify       post verify panel\n"
+        "  ?checkverify       diagnose verification setup\n"
         "  ?dmall <message>\n"
         "  ?dmrole @role <message>\n"
         "  ?nuke @user [rounds]  ghost ping everywhere\n"
@@ -579,6 +615,37 @@ async def setupverify(ctx):
     await target.send(embed=panel_embed(ctx.guild), view=EntryPanelView())
     if target != ctx.channel:
         await ctx.send(f"posted in {target.mention}.")
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def checkverify(ctx):
+    """Shows what's wrong with the verification setup."""
+    g, me = ctx.guild, ctx.guild.me
+    rookie = find_role(g, ROOKIE_ROLE_NAME)
+    recruiter_role = find_role(g, RECRUITER_ROLE_NAME)
+    verify_ch = get_verify_channel(g)
+    welcome_ch = await get_welcome_channel(g)
+
+    def tick(ok):
+        return "ok " if ok else "BAD"
+
+    lines = [
+        f"{tick(verify_ch)} verify channel: {verify_ch.name if verify_ch else 'not found'}",
+        f"{tick(welcome_ch)} welcome channel: {welcome_ch.name if welcome_ch else 'not found (set WELCOME_CHANNEL_ID)'}",
+        f"{tick(recruiter_role)} recruiter role: "
+        + (f"{recruiter_role.name} ({len(get_recruiters_all(g))} members)" if recruiter_role else f"'{RECRUITER_ROLE_NAME}' not found"),
+        f"{tick(rookie)} verified role: " + (rookie.name if rookie else f"'{ROOKIE_ROLE_NAME}' not found"),
+        f"{tick(me.guild_permissions.manage_roles)} bot has Manage Roles",
+        f"{tick(me.guild_permissions.manage_nicknames)} bot has Manage Nicknames",
+    ]
+    if rookie:
+        lines.append(f"{tick(rookie < me.top_role)} bot's top role ({me.top_role.name}) is above {rookie.name}")
+    for name in INFO_CHANNELS:
+        lines.append(f"{tick(find_channel(g, name))} channel {name}")
+    lines.append("note: nicknames can't be changed for the server owner or anyone above the bot's role.")
+    await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
 
 # ---------- mass DM (admin only) ----------
