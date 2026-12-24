@@ -29,9 +29,15 @@ WELCOME_INVITE_URL = os.getenv("WELCOME_INVITE_URL", "https://discord.gg/xhBrAxS
 INFO_CHANNELS = ["🕊️・clan-relations", "🏛️・clan-history", "🏆・ranks-info"]
 REQUEST_COOLDOWN = 600  # seconds before someone can send another request
 
+STAFF_APPS_CHANNEL_ID = int(os.getenv("STAFF_APPS_CHANNEL_ID", "0"))
+STAFF_APPS_CHANNEL_NAME = os.getenv("STAFF_APPS_CHANNEL_NAME", "🐝・staff-apps")
+TICKET_ROLE_NAME = os.getenv("TICKET_ROLE_NAME", "[+] Tickets")
+UNVERIFIED_ROLE_NAME = os.getenv("UNVERIFIED_ROLE_NAME", "Unverified")
+
 BLUE = discord.Color(0x4F7CC4)
 GREEN = discord.Color(0x4E9F6D)
 GREY = discord.Color(0x4E5058)
+DARK = discord.Color(0x2B2D31)
 
 # ---------- bot setup ----------
 intents = discord.Intents.default()
@@ -51,6 +57,8 @@ class ClanBot(commands.Bot):
     async def setup_hook(self):
         # keeps buttons working after restarts
         self.add_view(EntryPanelView())
+        self.add_view(TicketPanelView())
+        self.add_view(TicketControlView())
         self.add_dynamic_items(ReviewButton)
 
 
@@ -94,6 +102,15 @@ db.execute(
         channel_id INTEGER,
         message_id INTEGER,
         PRIMARY KEY (guild_id, user_id)
+    )"""
+)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS tickets (
+        guild_id   INTEGER,
+        channel_id INTEGER PRIMARY KEY,
+        user_id    INTEGER,
+        opened_at  REAL,
+        status     TEXT
     )"""
 )
 db.commit()
@@ -271,6 +288,36 @@ async def delete_join_panel(guild: discord.Guild, user_id: int):
             pass
 
 
+def find_unverified_role(guild: discord.Guild):
+    role = find_role(guild, UNVERIFIED_ROLE_NAME)
+    if role:
+        return role
+    # fall back to any role with "unverified" in its name
+    return discord.utils.find(lambda r: "unverified" in clean_name(r.name), guild.roles)
+
+
+async def finish_join_panel(guild: discord.Guild, member: discord.Member):
+    """After verifying, keep the join message but turn it into a 'verified' note."""
+    row = db.execute(
+        "SELECT channel_id, message_id FROM join_panels WHERE guild_id = ? AND user_id = ?",
+        (guild.id, member.id),
+    ).fetchone()
+    if not row:
+        return
+    db.execute("DELETE FROM join_panels WHERE guild_id = ? AND user_id = ?", (guild.id, member.id))
+    db.commit()
+    channel = guild.get_channel(row[0])
+    if not channel:
+        return
+    try:
+        await channel.get_partial_message(row[1]).edit(
+            embed=discord.Embed(description=f"{member.mention} is verified.", color=GREEN),
+            view=None,
+        )
+    except discord.HTTPException:
+        pass
+
+
 async def grant_verification(guild, member, recruiter, ign, region):
     """Give the role and set the nickname. Returns (ok, notes). notes say exactly what went wrong."""
     me = guild.me
@@ -288,6 +335,16 @@ async def grant_verification(guild, member, recruiter, ign, region):
         return False, [f"discord refused the role: {e.text}"]
 
     notes = []
+    unverified = find_unverified_role(guild)
+    if unverified and unverified in member.roles:
+        if unverified.managed or unverified >= me.top_role:
+            notes.append(f"couldn't remove '{unverified.name}' (bot's role must be above it)")
+        else:
+            try:
+                await member.remove_roles(unverified, reason=f"verified by {recruiter}")
+            except discord.HTTPException as e:
+                notes.append(f"couldn't remove '{unverified.name}' ({e.text})")
+
     if guild.owner_id == member.id:
         notes.append("couldn't set nickname (server owners can't be renamed by bots)")
     elif not me.guild_permissions.manage_nicknames:
@@ -374,7 +431,7 @@ class ReviewButton(
             )
 
         try:
-            await delete_join_panel(guild, member.id)
+            await finish_join_panel(guild, member)
             posted = await post_welcome(member, recruiter)
         except Exception:
             traceback.print_exc()
@@ -508,6 +565,178 @@ class EntryPanelView(discord.ui.View):
         await interaction.response.send_modal(IntakeModal())
 
 
+# ---------- staff application tickets ----------
+opening_ticket: set[int] = set()
+
+
+def get_staff_apps_channel(guild: discord.Guild):
+    channel = guild.get_channel(STAFF_APPS_CHANNEL_ID) or find_channel(guild, STAFF_APPS_CHANNEL_NAME)
+    return channel if isinstance(channel, discord.TextChannel) else None
+
+
+def existing_ticket(guild: discord.Guild, user_id: int):
+    row = db.execute(
+        "SELECT channel_id FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open'",
+        (guild.id, user_id),
+    ).fetchone()
+    if not row:
+        return None
+    channel = guild.get_channel(row[0])
+    if channel:
+        return channel
+    # channel was deleted by hand
+    db.execute("UPDATE tickets SET status = 'closed' WHERE channel_id = ?", (row[0],))
+    db.commit()
+    return None
+
+
+def ticket_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:20] or "user"
+
+
+def ticket_panel_embed(guild: discord.Guild) -> discord.Embed:
+    embed = discord.Embed(
+        description=(
+            "**Staff applications**\n"
+            "Press the button below to open a ticket. "
+            "Only you and staff can see it."
+        ),
+        color=DARK,
+    )
+    embed.set_footer(text=guild.name)
+    return embed
+
+
+class ApplyModal(discord.ui.Modal, title="Staff application"):
+    reason = discord.ui.TextInput(
+        label="Why do you want to be staff?",
+        style=discord.TextStyle.paragraph,
+        max_length=600,
+    )
+    experience = discord.ui.TextInput(
+        label="Previous experience",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=600,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild, user = interaction.guild, interaction.user
+
+        async def reply(text: str, color: discord.Color = DARK):
+            await interaction.followup.send(embed=note_embed(text, color=color), ephemeral=True)
+
+        if user.id in opening_ticket:
+            return await reply("Hold on, your ticket is being created.")
+        opening_ticket.add(user.id)
+        try:
+            found = existing_ticket(guild, user.id)
+            if found:
+                return await reply(f"You already have a ticket open: {found.mention}")
+
+            role = find_role(guild, TICKET_ROLE_NAME)
+            if not role:
+                return await reply("The ticket staff role doesn't exist. Tell an admin.")
+
+            panel_channel = get_staff_apps_channel(guild)
+            allowed = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True, attach_files=True
+            )
+            overwrites = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True,
+                    embed_links=True, manage_channels=True,
+                ),
+                user: allowed,
+                role: allowed,
+            }
+            try:
+                channel = await guild.create_text_channel(
+                    f"app-{ticket_slug(user.name)}",
+                    category=panel_channel.category if panel_channel else None,
+                    overwrites=overwrites,
+                    topic=f"staff application · {user.id}",
+                    reason=f"staff application from {user}",
+                )
+            except discord.HTTPException as e:
+                print(f"ticket create failed: {e!r}")
+                return await reply("Couldn't create the ticket. The bot needs Manage Channels. Tell an admin.")
+
+            db.execute(
+                "INSERT OR REPLACE INTO tickets (guild_id, channel_id, user_id, opened_at, status) "
+                "VALUES (?, ?, ?, ?, 'open')",
+                (guild.id, channel.id, user.id, time.time()),
+            )
+            db.commit()
+
+            embed = discord.Embed(
+                description=f"**Staff application**\n{user.mention}",
+                color=DARK,
+                timestamp=discord.utils.utcnow(),
+            )
+            embed.add_field(name="Why staff?", value=self.reason.value.strip() or "-", inline=False)
+            embed.add_field(name="Experience", value=self.experience.value.strip() or "-", inline=False)
+            embed.set_thumbnail(url=user.display_avatar.url)
+            await channel.send(
+                f"{role.mention} {user.mention}",
+                embed=embed,
+                view=TicketControlView(),
+                allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False),
+            )
+            await reply(f"Ticket opened: {channel.mention}", GREEN)
+        finally:
+            opening_ticket.discard(user.id)
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Apply", style=discord.ButtonStyle.secondary, custom_id="staff_apps_open")
+    async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            return await interaction.response.send_message("server only.", ephemeral=True)
+        found = existing_ticket(interaction.guild, interaction.user.id)
+        if found:
+            return await interaction.response.send_message(
+                embed=note_embed(f"You already have a ticket open: {found.mention}"), ephemeral=True
+            )
+        await interaction.response.send_modal(ApplyModal())
+
+
+class TicketControlView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.secondary, custom_id="staff_ticket_close")
+    async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild, channel, user = interaction.guild, interaction.channel, interaction.user
+        if not guild or not isinstance(user, discord.Member):
+            return await interaction.response.send_message("server only.", ephemeral=True)
+
+        row = db.execute(
+            "SELECT user_id FROM tickets WHERE channel_id = ? AND status = 'open'", (channel.id,)
+        ).fetchone()
+        role = find_role(guild, TICKET_ROLE_NAME)
+        is_staff = user.guild_permissions.administrator or (role is not None and role in user.roles)
+        is_owner = row is not None and row[0] == user.id
+        if not (is_staff or is_owner):
+            return await interaction.response.send_message(
+                embed=note_embed("Only staff or the applicant can close this.", color=GREY), ephemeral=True
+            )
+
+        db.execute("UPDATE tickets SET status = 'closed' WHERE channel_id = ?", (channel.id,))
+        db.commit()
+        await interaction.response.send_message(embed=note_embed("Closing in 5 seconds.", color=GREY))
+        await asyncio.sleep(5)
+        try:
+            await channel.delete(reason=f"ticket closed by {user}")
+        except discord.HTTPException:
+            pass
+
+
 # ---------- events ----------
 @bot.event
 async def on_ready():
@@ -595,7 +824,8 @@ async def help(ctx):
         "\n"
         "admin\n"
         "  ?setupverify       post verify panel\n"
-        "  ?checkverify       diagnose verification setup\n"
+        "  ?checkverify       diagnose verification + ticket setup\n"
+        "  ?setuptickets      post staff apps panel\n"
         "  ?dmall <message>\n"
         "  ?dmrole @role <message>\n"
         "  ?nuke @user [rounds]  ghost ping everywhere\n"
@@ -613,6 +843,18 @@ async def setupverify(ctx):
         return await ctx.send(f"couldn't find #{VERIFY_CHANNEL_NAME}.")
 
     await target.send(embed=panel_embed(ctx.guild), view=EntryPanelView())
+    if target != ctx.channel:
+        await ctx.send(f"posted in {target.mention}.")
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def setuptickets(ctx):
+    target = get_staff_apps_channel(ctx.guild)
+    if not target:
+        return await ctx.send(f"couldn't find #{STAFF_APPS_CHANNEL_NAME}.")
+    await target.send(embed=ticket_panel_embed(ctx.guild), view=TicketPanelView())
     if target != ctx.channel:
         await ctx.send(f"posted in {target.mention}.")
 
@@ -644,6 +886,19 @@ async def checkverify(ctx):
         lines.append(f"{tick(rookie < me.top_role)} bot's top role ({me.top_role.name}) is above {rookie.name}")
     for name in INFO_CHANNELS:
         lines.append(f"{tick(find_channel(g, name))} channel {name}")
+    unverified = find_unverified_role(g)
+    lines.append(
+        f"{tick(unverified)} unverified role: "
+        + (f"{unverified.name} (bot above it: {'yes' if unverified < me.top_role else 'NO'})" if unverified else "not found (nothing to remove)")
+    )
+    apps_ch = get_staff_apps_channel(g)
+    ticket_role = find_role(g, TICKET_ROLE_NAME)
+    lines.append(f"{tick(apps_ch)} staff apps channel: {apps_ch.name if apps_ch else 'not found'}")
+    lines.append(f"{tick(ticket_role)} ticket role: {ticket_role.name if ticket_role else repr(TICKET_ROLE_NAME) + ' not found'}")
+    lines.append(f"{tick(me.guild_permissions.manage_channels)} bot has Manage Channels")
+    if ticket_role:
+        pingable = ticket_role.mentionable or me.guild_permissions.mention_everyone
+        lines.append(f"{tick(pingable)} ticket role can be pinged (make it mentionable or give the bot Mention Everyone)")
     lines.append("note: nicknames can't be changed for the server owner or anyone above the bot's role.")
     await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
