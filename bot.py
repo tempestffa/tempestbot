@@ -7,7 +7,7 @@ import time
 import traceback
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 # ---------- config (env vars) ----------
 TOKEN = os.environ["DISCORD_TOKEN"]
@@ -33,6 +33,7 @@ STAFF_APPS_CHANNEL_ID = int(os.getenv("STAFF_APPS_CHANNEL_ID", "0"))
 STAFF_APPS_CHANNEL_NAME = os.getenv("STAFF_APPS_CHANNEL_NAME", "🐝・staff-apps")
 TICKET_ROLE_NAME = os.getenv("TICKET_ROLE_NAME", "[+] Tickets")
 UNVERIFIED_ROLE_NAME = os.getenv("UNVERIFIED_ROLE_NAME", "Unverified")
+REGIME_DAYS = int(os.getenv("REGIME_DAYS", 7))  # days without a recruit before demotion
 
 BLUE = discord.Color(0x4F7CC4)
 GREEN = discord.Color(0x4E9F6D)
@@ -60,6 +61,7 @@ class ClanBot(commands.Bot):
         self.add_view(TicketPanelView())
         self.add_view(TicketControlView())
         self.add_dynamic_items(ReviewButton)
+        regime_check.start()
 
 
 bot = ClanBot()
@@ -111,6 +113,25 @@ db.execute(
         user_id    INTEGER,
         opened_at  REAL,
         status     TEXT
+    )"""
+)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS regime (
+        guild_id     INTEGER,
+        user_id      INTEGER,
+        points       INTEGER DEFAULT 0,
+        last_recruit REAL,
+        base_nick    TEXT,
+        PRIMARY KEY (guild_id, user_id)
+    )"""
+)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS regime_credits (
+        guild_id     INTEGER,
+        recruit_id   INTEGER,
+        recruiter_id INTEGER,
+        at           REAL,
+        PRIMARY KEY (guild_id, recruit_id)
     )"""
 )
 db.commit()
@@ -437,7 +458,13 @@ class ReviewButton(
             traceback.print_exc()
             posted = False
 
-        notes = ["verified"] + problems
+        try:
+            regime_notes = await award_point(guild, recruiter, member)
+        except Exception:
+            traceback.print_exc()
+            regime_notes = []
+
+        notes = ["verified"] + problems + regime_notes
         if not posted:
             notes.append("couldn't post welcome message")
         await close(" · ".join(notes), GREEN)
@@ -737,6 +764,198 @@ class TicketControlView(discord.ui.View):
             pass
 
 
+# ---------- recruiter regime ----------
+def strip_points(nick: str) -> str:
+    return re.sub(r"\s*\+\d+$", "", nick).strip()
+
+
+def make_regime_nick(base: str, points: int) -> str:
+    suffix = f" +{points}"
+    return (base[: max(1, 32 - len(suffix))] + suffix)[:32]
+
+
+async def set_nick_safe(guild: discord.Guild, member: discord.Member, nick: str, reason: str):
+    """Returns None on success, or a short note saying why it failed."""
+    me = guild.me
+    if member.nick == nick:
+        return None
+    if guild.owner_id == member.id:
+        return "couldn't update nickname (server owners can't be renamed by bots)"
+    if not me.guild_permissions.manage_nicknames:
+        return "couldn't update nickname (bot is missing Manage Nicknames)"
+    if member.top_role >= me.top_role:
+        return "couldn't update nickname (their top role is above the bot's)"
+    try:
+        await member.edit(nick=nick, reason=reason)
+    except discord.HTTPException as e:
+        return f"couldn't update nickname ({e.text})"
+    return None
+
+
+async def award_point(guild: discord.Guild, recruiter: discord.Member, recruit: discord.Member) -> list[str]:
+    """+1 point for a regime recruiter when someone they recruited gets verified."""
+    row = db.execute(
+        "SELECT points, base_nick FROM regime WHERE guild_id = ? AND user_id = ?",
+        (guild.id, recruiter.id),
+    ).fetchone()
+    if not row:
+        return []
+
+    # one credit per recruit, so rejoining/re-verifying can't farm points
+    cur = db.execute(
+        "INSERT OR IGNORE INTO regime_credits (guild_id, recruit_id, recruiter_id, at) VALUES (?, ?, ?, ?)",
+        (guild.id, recruit.id, recruiter.id, time.time()),
+    )
+    if cur.rowcount == 0:
+        db.commit()
+        return []
+
+    points = row[0] + 1
+    db.execute(
+        "UPDATE regime SET points = ?, last_recruit = ? WHERE guild_id = ? AND user_id = ?",
+        (points, time.time(), guild.id, recruiter.id),
+    )
+    db.commit()
+
+    notes = [f"+1 point ({points})"]
+    problem = await set_nick_safe(guild, recruiter, make_regime_nick(row[1], points), "regime point")
+    if problem:
+        notes.append(problem)
+    return notes
+
+
+async def demote_recruiter(guild: discord.Guild, member: discord.Member, base: str, dm: bool = True) -> list[str]:
+    """Remove the recruiter role and put their nickname back."""
+    me = guild.me
+    notes = []
+    role = find_role(guild, RECRUITER_ROLE_NAME)
+    if role and role in member.roles:
+        if role.managed or role >= me.top_role or not me.guild_permissions.manage_roles:
+            notes.append("couldn't remove the recruiter role (check the bot's role position)")
+        else:
+            try:
+                await member.remove_roles(role, reason="regime: removed")
+            except discord.HTTPException as e:
+                notes.append(f"couldn't remove the recruiter role ({e.text})")
+
+    problem = await set_nick_safe(guild, member, base, "regime: removed")
+    if problem:
+        notes.append(problem)
+
+    if dm:
+        try:
+            await member.send(
+                embed=note_embed(
+                    f"You were removed as a recruiter in **{guild.name}** "
+                    f"after {REGIME_DAYS} days without a recruit.",
+                    color=GREY,
+                )
+            )
+        except discord.HTTPException:
+            pass
+    return notes
+
+
+@tasks.loop(minutes=10)
+async def regime_check():
+    cutoff = time.time() - REGIME_DAYS * 86400
+    rows = db.execute(
+        "SELECT guild_id, user_id, base_nick FROM regime WHERE last_recruit < ?", (cutoff,)
+    ).fetchall()
+    for guild_id, user_id, base in rows:
+        try:
+            guild = bot.get_guild(guild_id)
+            if not guild:
+                continue
+            db.execute("DELETE FROM regime WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+            db.commit()
+            member = guild.get_member(user_id)
+            if member:
+                notes = await demote_recruiter(guild, member, base)
+                print(f"regime: demoted {member} in {guild.name}" + (f" ({'; '.join(notes)})" if notes else ""))
+        except Exception:
+            traceback.print_exc()
+
+
+@regime_check.before_loop
+async def _before_regime_check():
+    await bot.wait_until_ready()
+
+
+@bot.group(invoke_without_command=True)
+@commands.guild_only()
+async def regime(ctx):
+    rows = db.execute(
+        "SELECT user_id, points, last_recruit FROM regime WHERE guild_id = ? ORDER BY points DESC, last_recruit DESC",
+        (ctx.guild.id,),
+    ).fetchall()
+    if not rows:
+        return await ctx.send("nobody in the regime yet.")
+    lines = [
+        f"`{i}.` <@{uid}> · **+{pts}** · demotes <t:{int(last + REGIME_DAYS * 86400)}:R>"
+        for i, (uid, pts, last) in enumerate(rows[:25], 1)
+    ]
+    embed = discord.Embed(title="Recruiter regime", description="\n".join(lines), color=DARK)
+    embed.set_footer(text=f"{REGIME_DAYS} days without a recruit = demoted")
+    await ctx.send(embed=embed)
+
+
+@regime.command(name="add")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def regime_add(ctx, member: discord.Member):
+    if member.bot:
+        return await ctx.send("no.")
+    if db.execute(
+        "SELECT 1 FROM regime WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id)
+    ).fetchone():
+        return await ctx.send("already in the regime.")
+
+    base = strip_points(member.nick or member.display_name)
+    db.execute(
+        "INSERT INTO regime (guild_id, user_id, points, last_recruit, base_nick) VALUES (?, ?, 0, ?, ?)",
+        (ctx.guild.id, member.id, time.time(), base),
+    )
+    db.commit()
+
+    notes = []
+    role = find_role(ctx.guild, RECRUITER_ROLE_NAME)
+    me = ctx.guild.me
+    if not role:
+        notes.append("recruiter role not found")
+    elif role not in member.roles:
+        if role.managed or role >= me.top_role or not me.guild_permissions.manage_roles:
+            notes.append("couldn't give the recruiter role (check the bot's role position)")
+        else:
+            try:
+                await member.add_roles(role, reason=f"regime: added by {ctx.author}")
+            except discord.HTTPException:
+                notes.append("couldn't give the recruiter role")
+
+    msg = f"{member.display_name} is in the regime. {REGIME_DAYS} days to land a recruit."
+    if notes:
+        msg += "\n" + "\n".join(notes)
+    await ctx.send(msg)
+
+
+@regime.command(name="remove")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def regime_remove(ctx, member: discord.Member):
+    row = db.execute(
+        "SELECT base_nick FROM regime WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id)
+    ).fetchone()
+    if not row:
+        return await ctx.send("not in the regime.")
+    db.execute("DELETE FROM regime WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
+    db.commit()
+    notes = await demote_recruiter(ctx.guild, member, row[0], dm=False)
+    msg = f"{member.display_name} removed."
+    if notes:
+        msg += "\n" + "\n".join(notes)
+    await ctx.send(msg)
+
+
 # ---------- events ----------
 @bot.event
 async def on_ready():
@@ -826,6 +1045,8 @@ async def help(ctx):
         "  ?setupverify       post verify panel\n"
         "  ?checkverify       diagnose verification + ticket setup\n"
         "  ?setuptickets      post staff apps panel\n"
+        "  ?regime            recruiter points\n"
+        "  ?regime add @user  / ?regime remove @user\n"
         "  ?dmall <message>\n"
         "  ?dmrole @role <message>\n"
         "  ?nuke @user [rounds]  ghost ping everywhere\n"
