@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import random
 import re
@@ -221,13 +222,21 @@ def find_role(guild: discord.Guild, name: str):
 
 
 def get_recruiters_all(guild: discord.Guild) -> list[discord.Member]:
-    role = find_role(guild, RECRUITER_ROLE_NAME)
-    return [m for m in role.members if not m.bot] if role else []
+    wanted = clean_name(RECRUITER_ROLE_NAME)
+    seen, out = set(), []
+    for role in guild.roles:
+        if clean_name(role.name) != wanted:
+            continue
+        for member in role.members:
+            if member.bot or member.id in seen:
+                continue
+            seen.add(member.id)
+            out.append(member)
+    return out
 
 
 def get_recruiters(guild: discord.Guild) -> list[discord.Member]:
-    members = sorted(get_recruiters_all(guild), key=lambda m: m.display_name.lower())
-    return members[:25]  # discord dropdown limit
+    return sorted(get_recruiters_all(guild), key=lambda m: m.display_name.lower())
 
 
 def make_nick(ign: str, region: str) -> str:
@@ -505,33 +514,44 @@ class ReviewButton(
 
 
 # ---------- intake ----------
+PICKER_PAGE_SIZE = 10  # discord allows 10 embeds per message
+
+
 class RecruiterSelect(discord.ui.Select):
     def __init__(self, recruiters, intake):
         super().__init__(
             placeholder="select your recruiter",
-            options=[discord.SelectOption(label=m.display_name[:100], value=str(m.id)) for m in recruiters],
+            options=[
+                discord.SelectOption(label=m.display_name[:100], value=str(m.id), description=f"@{m.name}"[:100])
+                for m in recruiters
+            ],
         )
         self.intake = intake
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
         guild, user = interaction.guild, interaction.user
+        picker = self.view
 
-        async def reply(text: str, keep_menu: bool = False, color: discord.Color = BLUE):
+        async def reply(text: str, color: discord.Color = BLUE):
             await interaction.edit_original_response(
-                embed=note_embed(text, color=color), view=self.view if keep_menu else None
+                content=None, embeds=[note_embed(text, color=color)], view=None
             )
+
+        async def retry(text: str):
+            content, embeds = picker.render(error=text)
+            await interaction.edit_original_response(content=content, embeds=embeds, view=picker)
 
         row = db.execute(
             "SELECT status, requested_at FROM verifications WHERE guild_id = ? AND user_id = ?",
             (guild.id, user.id),
         ).fetchone()
         if row and row[0] in ("pending", "ignored") and time.time() - (row[1] or 0) < REQUEST_COOLDOWN:
-            return await reply("You already sent a request. Wait a few minutes before trying again.", color=GREY)
+            return await reply("You already sent a request. Wait a few minutes before trying again.", GREY)
 
         recruiter = guild.get_member(int(self.values[0]))
         if not recruiter or recruiter not in get_recruiters_all(guild):
-            return await reply("They're not a recruiter anymore. Pick someone else.", keep_menu=True, color=GREY)
+            return await retry("They're not a recruiter anymore. Pick someone else.")
 
         # save before sending so the buttons work the moment the DM lands
         save_request(guild.id, user.id, recruiter.id, self.intake)
@@ -552,16 +572,64 @@ class RecruiterSelect(discord.ui.Select):
             await recruiter.send(embed=embed, view=view)
         except discord.HTTPException:
             set_status(guild.id, user.id, recruiter.id, "pending", "failed")
-            return await reply(
-                "Couldn't DM them. Ask them to open their DMs, or pick someone else.",
-                keep_menu=True,
-                color=GREY,
-            )
+            return await retry("Couldn't DM them. Ask them to open their DMs, or pick someone else.")
 
         await reply(
             f"Request sent to **{recruiter.display_name}**.\nYou'll get the role once they verify you.",
-            color=GREEN,
+            GREEN,
         )
+
+
+class PageButton(discord.ui.Button):
+    def __init__(self, label: str, step: int, disabled: bool):
+        super().__init__(label=label, style=discord.ButtonStyle.secondary, disabled=disabled)
+        self.step = step
+
+    async def callback(self, interaction: discord.Interaction):
+        picker = self.view
+        picker.page = max(0, min(picker.pages - 1, picker.page + self.step))
+        picker.rebuild()
+        content, embeds = picker.render()
+        await interaction.response.edit_message(content=content, embeds=embeds, view=picker)
+
+
+class RecruiterPicker(discord.ui.View):
+    """Every recruiter, 10 per page, each shown with their name and server avatar."""
+
+    def __init__(self, recruiters, intake):
+        super().__init__(timeout=300)
+        self.recruiters = recruiters
+        self.intake = intake
+        self.page = 0
+        self.pages = max(1, math.ceil(len(recruiters) / PICKER_PAGE_SIZE))
+        self.rebuild()
+
+    def current(self):
+        start = self.page * PICKER_PAGE_SIZE
+        return self.recruiters[start : start + PICKER_PAGE_SIZE]
+
+    def rebuild(self):
+        self.clear_items()
+        self.add_item(RecruiterSelect(self.current(), self.intake))
+        if self.pages > 1:
+            self.add_item(PageButton("Prev", -1, self.page == 0))
+            counter = discord.ui.Button(label=f"{self.page + 1}/{self.pages}", disabled=True)
+            self.add_item(counter)
+            self.add_item(PageButton("Next", 1, self.page >= self.pages - 1))
+
+    def render(self, error: str | None = None):
+        head = "**Who recruited you?**"
+        if self.pages > 1:
+            head += f" · page {self.page + 1}/{self.pages}"
+        head += "\nPick the member who recruited you. They'll get a request to verify you."
+        if error:
+            head = f"{error}\n\n{head}"
+        embeds = []
+        for member in self.current():
+            embed = discord.Embed(color=DARK)
+            embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+            embeds.append(embed)
+        return head, embeds
 
 
 class IntakeModal(discord.ui.Modal, title="Verification"):
@@ -570,9 +638,16 @@ class IntakeModal(discord.ui.Modal, title="Verification"):
     tier = discord.ui.TextInput(label="Tier", placeholder="e.g. HT4, or none", max_length=32)
 
     async def on_submit(self, interaction: discord.Interaction):
-        recruiters = [m for m in get_recruiters(interaction.guild) if m != interaction.user]
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if not guild.chunked:
+            try:
+                await guild.chunk()
+            except Exception:
+                pass
+        recruiters = [m for m in get_recruiters(guild) if m != interaction.user]
         if not recruiters:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 embed=note_embed("No recruiters available. Message an admin.", color=GREY), ephemeral=True
             )
         intake = {
@@ -580,16 +655,9 @@ class IntakeModal(discord.ui.Modal, title="Verification"):
             "region": self.region.value.strip(),
             "tier": self.tier.value.strip(),
         }
-        view = discord.ui.View(timeout=240)
-        view.add_item(RecruiterSelect(recruiters, intake))
-        await interaction.response.send_message(
-            embed=note_embed(
-                "Select the member who recruited you. They'll get a request to verify you.",
-                title="Who recruited you?",
-            ),
-            view=view,
-            ephemeral=True,
-        )
+        picker = RecruiterPicker(recruiters, intake)
+        content, embeds = picker.render()
+        await interaction.followup.send(content=content, embeds=embeds, view=picker, ephemeral=True)
 
 
 class EntryPanelView(discord.ui.View):
@@ -1115,6 +1183,162 @@ async def regime_remove(ctx, member: discord.Member):
     await ctx.send(msg)
 
 
+def regime_nick(base: str, points: int) -> str:
+    return base if points <= 0 else make_regime_nick(base, points)
+
+
+async def change_points(ctx, targets, amount: int, sign: int):
+    """Add (sign=1) or remove (sign=-1) points for regime members. Targets can be users and roles."""
+    if amount <= 0 or targets_include_everyone(targets):
+        return await ctx.send("no.")
+    members = expand_targets(targets)
+    if not members:
+        return await ctx.send("nobody to update.")
+
+    changed, skipped, nick_fail = [], 0, 0
+    async with ctx.typing():
+        for member in members:
+            row = db.execute(
+                "SELECT points, base_nick FROM regime WHERE guild_id = ? AND user_id = ?",
+                (ctx.guild.id, member.id),
+            ).fetchone()
+            if not row:
+                skipped += 1
+                continue
+            total = max(0, row[0] + sign * amount)
+            db.execute(
+                "UPDATE regime SET points = ? WHERE guild_id = ? AND user_id = ?",
+                (total, ctx.guild.id, member.id),
+            )
+            db.commit()
+            if await set_nick_safe(ctx.guild, member, regime_nick(row[1], total), "regime points changed"):
+                nick_fail += 1
+            changed.append((member, total))
+
+    if not changed:
+        return await ctx.send("none of them are in the regime.")
+    verb = "added" if sign > 0 else "removed"
+    if len(changed) == 1:
+        msg = f"{verb} {amount} for {changed[0][0].display_name}. now +{changed[0][1]}."
+    else:
+        msg = f"{verb} {amount} point{'s' if amount != 1 else ''} for {len(changed)} members."
+    if skipped:
+        msg += f"\n{skipped} not in the regime."
+    if nick_fail:
+        msg += f"\ncouldn't update {nick_fail} nickname{'s' if nick_fail != 1 else ''}."
+    await ctx.send(msg)
+
+
+@regime.group(name="points", invoke_without_command=True)
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def regime_points(ctx):
+    await ctx.send("`?regime points add @user/@role n`\n`?regime points remove @user/@role n`\n`?regime points reset [@user/@role]`")
+
+
+@regime_points.command(name="add")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def regime_points_add(ctx, targets: commands.Greedy[Union[discord.Member, discord.Role]], amount: int):
+    await change_points(ctx, targets, amount, 1)
+
+
+@regime_points.command(name="remove")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def regime_points_remove(ctx, targets: commands.Greedy[Union[discord.Member, discord.Role]], amount: int):
+    await change_points(ctx, targets, amount, -1)
+
+
+@regime_points.command(name="reset")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def regime_points_reset(ctx, targets: commands.Greedy[Union[discord.Member, discord.Role]]):
+    """No target = reset points for the whole regime."""
+    if targets_include_everyone(targets):
+        return await ctx.send("no.")
+
+    if targets:
+        ids = [m.id for m in expand_targets(targets)]
+    else:
+        ids = [r[0] for r in db.execute("SELECT user_id FROM regime WHERE guild_id = ?", (ctx.guild.id,))]
+        if not ids:
+            return await ctx.send("nobody in the regime.")
+        await ctx.send(
+            f"reset points for all {len(ids)} regime members and restore their nicknames? "
+            "type `confirm`. anything else cancels."
+        )
+
+        def check(m):
+            return m.author == ctx.author and m.channel == ctx.channel
+
+        try:
+            reply = await bot.wait_for("message", check=check, timeout=30)
+        except asyncio.TimeoutError:
+            return await ctx.send("timed out.")
+        if reply.content.strip().lower() != "confirm":
+            return await ctx.send("cancelled.")
+
+    done, nick_fail = 0, 0
+    async with ctx.typing():
+        for uid in ids:
+            row = db.execute(
+                "SELECT base_nick FROM regime WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, uid)
+            ).fetchone()
+            if not row:
+                continue
+            db.execute("UPDATE regime SET points = 0 WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, uid))
+            db.commit()
+            done += 1
+            member = ctx.guild.get_member(uid)
+            if member:
+                if await set_nick_safe(ctx.guild, member, row[0], "regime points reset"):
+                    nick_fail += 1
+                await asyncio.sleep(0.3)
+
+    msg = f"reset points for {done} member{'s' if done != 1 else ''}."
+    if nick_fail:
+        msg += f"\ncouldn't update {nick_fail} nickname{'s' if nick_fail != 1 else ''}."
+    await ctx.send(msg)
+
+
+async def start_new_quota(ctx):
+    now = time.time()
+    cur = db.execute(
+        "UPDATE regime SET period_start = ?, period_count = 0, reminded = 0 WHERE guild_id = ?",
+        (now, ctx.guild.id),
+    )
+    db.commit()
+    if cur.rowcount == 0:
+        return await ctx.send("nobody in the regime.")
+    end = int(now + REGIME_DAYS * 86400)
+    await ctx.send(
+        f"new quota started for {cur.rowcount} member{'s' if cur.rowcount != 1 else ''}. "
+        f"{REGIME_QUOTA} recruits by <t:{end}:R>."
+    )
+
+
+@bot.group(name="new", invoke_without_command=True)
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def new_group(ctx):
+    await ctx.send("did you mean `?new quota`?")
+
+
+@new_group.command(name="quota")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def new_quota(ctx):
+    await start_new_quota(ctx)
+
+
+@bot.command(name="newquota")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def newquota(ctx):
+    await start_new_quota(ctx)
+
+
 @regime.group(name="exempt", invoke_without_command=True)
 @commands.guild_only()
 async def regime_exempt(ctx, targets: commands.Greedy[Union[discord.Member, discord.Role]]):
@@ -1287,6 +1511,9 @@ async def help(ctx):
         "  ?regime            recruiter points\n"
         "  ?regime add @user/@role [pts]  (role = everyone in it)\n"
         "  ?regime remove @user\n"
+        "  ?regime points add/remove @user/@role n\n"
+        "  ?regime points reset [@user/@role]   (no target = everyone)\n"
+        "  ?new quota         fresh quota week for everyone\n"
         "  ?regime exempt [@user/@role]   skip the quota (remove: ?regime exempt remove)\n"
         "  ?regime sync       import recruiters from +N nicknames\n"
         "  ?dmall <message>\n"
