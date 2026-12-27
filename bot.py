@@ -5,6 +5,7 @@ import re
 import sqlite3
 import time
 import traceback
+from typing import Union
 
 import discord
 from discord.ext import commands, tasks
@@ -34,7 +35,7 @@ STAFF_APPS_CHANNEL_NAME = os.getenv("STAFF_APPS_CHANNEL_NAME", "🐝・staff-app
 TICKET_ROLE_NAME = os.getenv("TICKET_ROLE_NAME", "[+] Tickets")
 UNVERIFIED_ROLE_NAME = os.getenv("UNVERIFIED_ROLE_NAME", "Unverified")
 REGIME_DAYS = int(os.getenv("REGIME_DAYS", 7))              # length of one quota cycle
-REGIME_QUOTA = int(os.getenv("REGIME_QUOTA", 2))            # recruits needed per cycle to survive
+REGIME_QUOTA = int(os.getenv("REGIME_QUOTA", 8))            # recruits needed per cycle to survive
 REGIME_REMIND_DAYS = int(os.getenv("REGIME_REMIND_DAYS", 3))  # DM this many days before the cycle ends
 
 BLUE = discord.Color(0x4F7CC4)
@@ -144,6 +145,13 @@ db.execute(
         recruiter_id INTEGER,
         at           REAL,
         PRIMARY KEY (guild_id, recruit_id)
+    )"""
+)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS regime_exempt (
+        guild_id INTEGER,
+        user_id  INTEGER,
+        PRIMARY KEY (guild_id, user_id)
     )"""
 )
 db.commit()
@@ -869,6 +877,61 @@ async def demote_recruiter(guild: discord.Guild, member: discord.Member, base: s
     return notes
 
 
+def expand_targets(targets) -> list[discord.Member]:
+    """Members and roles -> a flat list of unique, non-bot members."""
+    seen, out = set(), []
+    for target in targets:
+        members = target.members if isinstance(target, discord.Role) else [target]
+        for member in members:
+            if member.bot or member.id in seen:
+                continue
+            seen.add(member.id)
+            out.append(member)
+    return out
+
+
+def targets_include_everyone(targets) -> bool:
+    return any(isinstance(t, discord.Role) and t.is_default() for t in targets)
+
+
+def is_exempt(guild_id: int, user_id: int) -> bool:
+    return db.execute(
+        "SELECT 1 FROM regime_exempt WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+    ).fetchone() is not None
+
+
+async def enroll_member(guild: discord.Guild, member: discord.Member, points: int, actor):
+    """Put someone in the regime and make sure they have the recruiter role. Returns (added, notes)."""
+    if db.execute(
+        "SELECT 1 FROM regime WHERE guild_id = ? AND user_id = ?", (guild.id, member.id)
+    ).fetchone():
+        return False, []
+
+    now = time.time()
+    base = strip_points(member.nick or member.display_name)
+    db.execute(
+        "INSERT INTO regime (guild_id, user_id, points, last_recruit, base_nick, period_start, period_count, reminded) "
+        "VALUES (?, ?, ?, ?, ?, ?, 0, 0)",
+        (guild.id, member.id, points, now, base, now),
+    )
+    db.commit()
+
+    notes = []
+    role = find_role(guild, RECRUITER_ROLE_NAME)
+    me = guild.me
+    if not role:
+        notes.append("recruiter role not found")
+    elif role not in member.roles:
+        if role.managed or role >= me.top_role or not me.guild_permissions.manage_roles:
+            notes.append("couldn't give the recruiter role (check the bot's role position)")
+        else:
+            try:
+                await member.add_roles(role, reason=f"regime: added by {actor}")
+            except discord.HTTPException:
+                notes.append("couldn't give the recruiter role to everyone")
+    return True, notes
+
+
 def nick_points(member: discord.Member):
     """Reads the points out of a nickname like 'TwilightSabby | EU +30'."""
     m = re.search(r"\+(\d+)\s*$", member.display_name)
@@ -910,6 +973,7 @@ async def regime_check():
     rows = db.execute(
         "SELECT guild_id, user_id, base_nick, period_start, period_count, reminded FROM regime"
     ).fetchall()
+    exempt = set(db.execute("SELECT guild_id, user_id FROM regime_exempt").fetchall())
     for guild_id, user_id, base, start, count, reminded in rows:
         try:
             guild = bot.get_guild(guild_id)
@@ -919,8 +983,8 @@ async def regime_check():
 
             # cycle is over
             if now >= end:
-                if count >= REGIME_QUOTA:
-                    # quota met: survive, start a fresh cycle
+                if count >= REGIME_QUOTA or (guild_id, user_id) in exempt:
+                    # quota met (or exempt): survive, start a fresh cycle
                     new_start = start + period
                     if new_start + period <= now:  # bot was offline a long time
                         new_start = now
@@ -940,7 +1004,12 @@ async def regime_check():
                 continue
 
             # reminder a few days before the cycle ends
-            if not reminded and count < REGIME_QUOTA and now >= end - REGIME_REMIND_DAYS * 86400:
+            if (
+                not reminded
+                and count < REGIME_QUOTA
+                and (guild_id, user_id) not in exempt
+                and now >= end - REGIME_REMIND_DAYS * 86400
+            ):
                 db.execute(
                     "UPDATE regime SET reminded = 1 WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
                 )
@@ -981,10 +1050,14 @@ async def regime(ctx):
     ).fetchall()
     if not rows:
         return await ctx.send("nobody in the regime yet.")
-    lines = [
-        f"`{i}.` <@{uid}> · **+{pts}** · quota {min(cnt, REGIME_QUOTA)}/{REGIME_QUOTA} · ends <t:{int(start + REGIME_DAYS * 86400)}:R>"
-        for i, (uid, pts, start, cnt) in enumerate(rows[:25], 1)
-    ]
+    exempt = {r[0] for r in db.execute("SELECT user_id FROM regime_exempt WHERE guild_id = ?", (ctx.guild.id,))}
+    lines = []
+    for i, (uid, pts, start, cnt) in enumerate(rows[:25], 1):
+        if uid in exempt:
+            tail = "exempt"
+        else:
+            tail = f"quota {min(cnt, REGIME_QUOTA)}/{REGIME_QUOTA} · ends <t:{int(start + REGIME_DAYS * 86400)}:R>"
+        lines.append(f"`{i}.` <@{uid}> · **+{pts}** · {tail}")
     embed = discord.Embed(title="Recruiter regime", description="\n".join(lines), color=DARK)
     embed.set_footer(text=f"{len(rows)} members · {REGIME_QUOTA} recruits per {REGIME_DAYS} days or you're demoted")
     await ctx.send(embed=embed)
@@ -993,41 +1066,34 @@ async def regime(ctx):
 @regime.command(name="add")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
-async def regime_add(ctx, member: discord.Member, points: int = 0):
-    if member.bot or points < 0:
+async def regime_add(ctx, targets: commands.Greedy[Union[discord.Member, discord.Role]], points: int = 0):
+    """?regime add @user  or  ?regime add @role (adds everyone with that role)."""
+    if points < 0 or targets_include_everyone(targets):
         return await ctx.send("no.")
-    if db.execute(
-        "SELECT 1 FROM regime WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id)
-    ).fetchone():
-        return await ctx.send("already in the regime.")
+    members = expand_targets(targets)
+    if not members:
+        return await ctx.send("nobody to add.")
 
-    now = time.time()
-    base = strip_points(member.nick or member.display_name)
-    db.execute(
-        "INSERT INTO regime (guild_id, user_id, points, last_recruit, base_nick, period_start, period_count, reminded) "
-        "VALUES (?, ?, ?, ?, ?, ?, 0, 0)",
-        (ctx.guild.id, member.id, points, now, base, now),
-    )
-    db.commit()
+    added, already, notes = [], 0, set()
+    async with ctx.typing():
+        for member in members:
+            ok, member_notes = await enroll_member(ctx.guild, member, points, ctx.author)
+            if ok:
+                added.append(member)
+            else:
+                already += 1
+            notes.update(member_notes)
 
-    notes = []
-    role = find_role(ctx.guild, RECRUITER_ROLE_NAME)
-    me = ctx.guild.me
-    if not role:
-        notes.append("recruiter role not found")
-    elif role not in member.roles:
-        if role.managed or role >= me.top_role or not me.guild_permissions.manage_roles:
-            notes.append("couldn't give the recruiter role (check the bot's role position)")
-        else:
-            try:
-                await member.add_roles(role, reason=f"regime: added by {ctx.author}")
-            except discord.HTTPException:
-                notes.append("couldn't give the recruiter role")
-
-    end = int(now + REGIME_DAYS * 86400)
-    msg = f"{member.display_name} is in the regime. Quota: {REGIME_QUOTA} recruits by <t:{end}:R>."
+    end = int(time.time() + REGIME_DAYS * 86400)
+    if not added:
+        msg = "everyone is already in the regime."
+    elif len(added) == 1 and not already:
+        msg = f"{added[0].display_name} is in the regime. Quota: {REGIME_QUOTA} recruits by <t:{end}:R>."
+    else:
+        msg = f"added {len(added)} to the regime" + (f" ({already} already in)" if already else "")
+        msg += f". Quota: {REGIME_QUOTA} recruits by <t:{end}:R>."
     if notes:
-        msg += "\n" + "\n".join(notes)
+        msg += "\n" + "\n".join(sorted(notes))
     await ctx.send(msg)
 
 
@@ -1047,6 +1113,57 @@ async def regime_remove(ctx, member: discord.Member):
     if notes:
         msg += "\n" + "\n".join(notes)
     await ctx.send(msg)
+
+
+@regime.group(name="exempt", invoke_without_command=True)
+@commands.guild_only()
+async def regime_exempt(ctx, targets: commands.Greedy[Union[discord.Member, discord.Role]]):
+    """?regime exempt  lists. ?regime exempt @user/@role  exempts them from the quota."""
+    if not targets:
+        rows = db.execute("SELECT user_id FROM regime_exempt WHERE guild_id = ?", (ctx.guild.id,)).fetchall()
+        if not rows:
+            return await ctx.send("nobody is exempt.")
+        embed = discord.Embed(
+            title="Exempt from quota",
+            description="\n".join(f"<@{uid}>" for (uid,) in rows[:50]),
+            color=DARK,
+        )
+        return await ctx.send(embed=embed)
+
+    if not ctx.author.guild_permissions.administrator:
+        return await ctx.send("no.")
+    if targets_include_everyone(targets):
+        return await ctx.send("no.")
+    members = expand_targets(targets)
+    if not members:
+        return await ctx.send("nobody to exempt.")
+    for member in members:
+        db.execute(
+            "INSERT OR IGNORE INTO regime_exempt (guild_id, user_id) VALUES (?, ?)", (ctx.guild.id, member.id)
+        )
+    db.commit()
+    await ctx.send(
+        f"{members[0].display_name} is exempt from the quota."
+        if len(members) == 1
+        else f"{len(members)} members are exempt from the quota."
+    )
+
+
+@regime_exempt.command(name="remove")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def regime_exempt_remove(ctx, targets: commands.Greedy[Union[discord.Member, discord.Role]]):
+    members = expand_targets(targets)
+    if not members or targets_include_everyone(targets):
+        return await ctx.send("nobody to remove.")
+    for member in members:
+        db.execute("DELETE FROM regime_exempt WHERE guild_id = ? AND user_id = ?", (ctx.guild.id, member.id))
+    db.commit()
+    await ctx.send(
+        f"{members[0].display_name} is no longer exempt."
+        if len(members) == 1
+        else f"{len(members)} members are no longer exempt."
+    )
 
 
 @regime.command(name="sync")
@@ -1168,7 +1285,9 @@ async def help(ctx):
         "  ?checkverify       diagnose verification + ticket setup\n"
         "  ?setuptickets      post staff apps panel\n"
         "  ?regime            recruiter points\n"
-        "  ?regime add @user [pts]  / ?regime remove @user\n"
+        "  ?regime add @user/@role [pts]  (role = everyone in it)\n"
+        "  ?regime remove @user\n"
+        "  ?regime exempt [@user/@role]   skip the quota (remove: ?regime exempt remove)\n"
         "  ?regime sync       import recruiters from +N nicknames\n"
         "  ?dmall <message>\n"
         "  ?dmrole @role <message>\n"
