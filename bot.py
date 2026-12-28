@@ -155,6 +155,21 @@ db.execute(
         PRIMARY KEY (guild_id, user_id)
     )"""
 )
+db.execute(
+    """CREATE TABLE IF NOT EXISTS ping_seen (
+        guild_id INTEGER,
+        user_id  INTEGER,
+        PRIMARY KEY (guild_id, user_id)
+    )"""
+)
+db.execute(
+    """CREATE TABLE IF NOT EXISTS settings (
+        guild_id INTEGER,
+        key      TEXT,
+        value    TEXT,
+        PRIMARY KEY (guild_id, key)
+    )"""
+)
 db.commit()
 
 
@@ -1508,6 +1523,93 @@ async def regime_sync(ctx):
     await ctx.send("\n".join(lines))
 
 
+# ---------- ping on join ----------
+background_tasks: set = set()
+
+
+def setting_get(guild_id: int, key: str, default: str) -> str:
+    row = db.execute(
+        "SELECT value FROM settings WHERE guild_id = ? AND key = ?", (guild_id, key)
+    ).fetchone()
+    return row[0] if row else default
+
+
+def setting_set(guild_id: int, key: str, value: str):
+    db.execute(
+        "INSERT INTO settings (guild_id, key, value) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id, key) DO UPDATE SET value = excluded.value",
+        (guild_id, key, value),
+    )
+    db.commit()
+
+
+async def ping_on_join(member: discord.Member):
+    """Ghost ping the member in every channel they can see, then delete each ping."""
+    guild = member.guild
+    me = guild.me
+    skip = get_verify_channel(guild)
+    channels = [
+        c for c in guild.text_channels
+        if c != skip and c.permissions_for(me).send_messages and c.permissions_for(member).view_channel
+    ]
+    for channel in channels:
+        try:
+            ping = await channel.send(member.mention)
+            await ping.delete()
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(0.3)
+
+
+def mark_existing_rookies(guild: discord.Guild):
+    """Anyone who already has the role counts as 'seen', so only brand new members get pinged."""
+    role = find_role(guild, ROOKIE_ROLE_NAME)
+    if not role:
+        return
+    for member in role.members:
+        db.execute(
+            "INSERT OR IGNORE INTO ping_seen (guild_id, user_id) VALUES (?, ?)", (guild.id, member.id)
+        )
+    db.commit()
+
+
+@bot.event
+async def on_member_update(before, after):
+    if after.bot:
+        return
+    role = find_role(after.guild, ROOKIE_ROLE_NAME)
+    if not role or role in before.roles or role not in after.roles:
+        return
+
+    # first time they get the role (verified by the bot or given by hand)
+    cur = db.execute(
+        "INSERT OR IGNORE INTO ping_seen (guild_id, user_id) VALUES (?, ?)", (after.guild.id, after.id)
+    )
+    db.commit()
+    if cur.rowcount == 0:
+        return
+    if setting_get(after.guild.id, "ping_on_join", "on") != "on":
+        return
+
+    task = asyncio.create_task(ping_on_join(after))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+
+@bot.command(name="pingonjoin")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def pingonjoin(ctx, mode: str = None):
+    if mode is None:
+        state = setting_get(ctx.guild.id, "ping_on_join", "on")
+        return await ctx.send(f"ping on join is **{state}**. `?pingonjoin on` / `?pingonjoin off`")
+    mode = mode.lower()
+    if mode not in ("on", "off"):
+        return await ctx.send("use `?pingonjoin on` or `?pingonjoin off`.")
+    setting_set(ctx.guild.id, "ping_on_join", mode)
+    await ctx.send(f"ping on join is now **{mode}**.")
+
+
 # ---------- events ----------
 @bot.event
 async def on_ready():
@@ -1518,6 +1620,11 @@ async def on_ready():
             imported, _ = await sync_regime(guild)
             if imported:
                 print(f"regime: imported {len(imported)} from nicknames in {guild.name}")
+        except Exception:
+            traceback.print_exc()
+    for guild in bot.guilds:
+        try:
+            mark_existing_rookies(guild)
         except Exception:
             traceback.print_exc()
 
@@ -1606,6 +1713,7 @@ async def help(ctx):
         "  ?setupverify       post verify panel\n"
         "  ?checkverify       diagnose verification + ticket setup\n"
         "  ?setuptickets      post staff apps panel\n"
+        "  ?pingonjoin [on|off]  ghost ping new members when verified\n"
         "  ?regime            recruiter points\n"
         "  ?regime add @user/@role [pts]  (role = everyone in it)\n"
         "  ?regime remove @user\n"
@@ -1687,6 +1795,7 @@ async def checkverify(ctx):
     if ticket_role:
         pingable = ticket_role.mentionable or me.guild_permissions.mention_everyone
         lines.append(f"{tick(pingable)} ticket role can be pinged (make it mentionable or give the bot Mention Everyone)")
+    lines.append(f"ok  ping on join: {setting_get(g.id, 'ping_on_join', 'on')}")
     blocked = [m for m in get_recruiters_all(g) if m.id == g.owner_id or m.top_role >= me.top_role]
     lines.append(
         f"{tick(not blocked)} recruiters the bot can't rename: {len(blocked)}"
