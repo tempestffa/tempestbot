@@ -881,13 +881,18 @@ async def set_nick_safe(guild: discord.Guild, member: discord.Member, nick: str,
 
 
 async def award_point(guild: discord.Guild, recruiter: discord.Member, recruit: discord.Member) -> list[str]:
-    """+1 point for a regime recruiter when someone they recruited gets verified."""
-    row = db.execute(
-        "SELECT points, base_nick, period_count FROM regime WHERE guild_id = ? AND user_id = ?",
-        (guild.id, recruiter.id),
-    ).fetchone()
+    """+1 point for a recruiter when someone they recruited gets verified."""
+    notes = []
+    query = "SELECT points, base_nick, period_count FROM regime WHERE guild_id = ? AND user_id = ?"
+    row = db.execute(query, (guild.id, recruiter.id)).fetchone()
     if not row:
-        return []
+        # holding the recruiter role means you're in the regime
+        added, _ = await enroll_member(guild, recruiter, nick_points(recruiter) or 0, bot.user)
+        row = db.execute(query, (guild.id, recruiter.id)).fetchone()
+        if not row:
+            return []
+        if added:
+            notes.append("joined the regime")
 
     # one credit per recruit, so rejoining/re-verifying can't farm points
     cur = db.execute(
@@ -896,7 +901,7 @@ async def award_point(guild: discord.Guild, recruiter: discord.Member, recruit: 
     )
     if cur.rowcount == 0:
         db.commit()
-        return []
+        return notes + ["no point (they were already counted)"]
 
     points = row[0] + 1
     count = row[2] + 1
@@ -906,7 +911,7 @@ async def award_point(guild: discord.Guild, recruiter: discord.Member, recruit: 
     )
     db.commit()
 
-    notes = [f"+1 point ({points}) · quota {min(count, REGIME_QUOTA)}/{REGIME_QUOTA}"]
+    notes.append(f"+1 point ({points}) · quota {min(count, REGIME_QUOTA)}/{REGIME_QUOTA}")
     problem = await set_nick_safe(guild, recruiter, make_regime_nick(row[1], points), "regime point")
     if problem:
         notes.append(problem)
@@ -1108,6 +1113,86 @@ async def _before_regime_check():
     await bot.wait_until_ready()
 
 
+REGIME_PAGE_SIZE = 8
+
+
+def quota_bar(count: int) -> str:
+    width = 8
+    filled = width if count >= REGIME_QUOTA else round(count / REGIME_QUOTA * width)
+    return "▰" * filled + "▱" * (width - filled)
+
+
+class RegimeView(discord.ui.View):
+    def __init__(self, guild: discord.Guild, rows, exempt: set, author_id: int):
+        super().__init__(timeout=120)
+        self.guild = guild
+        self.rows = rows
+        self.exempt = exempt
+        self.author_id = author_id
+        self.page = 0
+        self.pages = max(1, math.ceil(len(rows) / REGIME_PAGE_SIZE))
+        self.message = None
+        self.sync_buttons()
+
+    def sync_buttons(self):
+        self.prev_button.disabled = self.page == 0
+        self.next_button.disabled = self.page >= self.pages - 1
+
+    def embed(self) -> discord.Embed:
+        total = sum(r[1] for r in self.rows)
+        met = sum(1 for r in self.rows if r[3] >= REGIME_QUOTA)
+        head = f"**{len(self.rows)}** members · **{total}** points · **{met}** on quota\n\n"
+
+        start = self.page * REGIME_PAGE_SIZE
+        entries = []
+        for rank, (uid, pts, period_start, count) in enumerate(self.rows[start : start + REGIME_PAGE_SIZE], start + 1):
+            top = f"`{rank}.` <@{uid}> · **+{pts}**"
+            if uid in self.exempt:
+                bottom = "exempt from quota"
+            else:
+                bottom = f"{quota_bar(count)} `{min(count, REGIME_QUOTA)}/{REGIME_QUOTA}`"
+                bottom += " · done" if count >= REGIME_QUOTA else f" · ends <t:{int(period_start + REGIME_DAYS * 86400)}:R>"
+            entries.append(f"{top}\n{bottom}")
+
+        embed = discord.Embed(
+            title="Recruiter regime",
+            description=head + "\n\n".join(entries),
+            color=BLUE,
+        )
+        if self.guild.icon:
+            embed.set_thumbnail(url=self.guild.icon.url)
+        footer = f"{REGIME_QUOTA} recruits per {REGIME_DAYS} days or you're demoted"
+        if self.pages > 1:
+            footer = f"page {self.page + 1}/{self.pages} · " + footer
+        embed.set_footer(text=footer)
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("run `?regime` yourself to flip pages.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary)
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page -= 1
+        self.sync_buttons()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page += 1
+        self.sync_buttons()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
 @bot.group(invoke_without_command=True)
 @commands.guild_only()
 async def regime(ctx):
@@ -1119,16 +1204,11 @@ async def regime(ctx):
     if not rows:
         return await ctx.send("nobody in the regime yet.")
     exempt = {r[0] for r in db.execute("SELECT user_id FROM regime_exempt WHERE guild_id = ?", (ctx.guild.id,))}
-    lines = []
-    for i, (uid, pts, start, cnt) in enumerate(rows[:25], 1):
-        if uid in exempt:
-            tail = "exempt"
-        else:
-            tail = f"quota {min(cnt, REGIME_QUOTA)}/{REGIME_QUOTA} · ends <t:{int(start + REGIME_DAYS * 86400)}:R>"
-        lines.append(f"`{i}.` <@{uid}> · **+{pts}** · {tail}")
-    embed = discord.Embed(title="Recruiter regime", description="\n".join(lines), color=DARK)
-    embed.set_footer(text=f"{len(rows)} members · {REGIME_QUOTA} recruits per {REGIME_DAYS} days or you're demoted")
-    await ctx.send(embed=embed)
+    view = RegimeView(ctx.guild, rows, exempt, ctx.author.id)
+    if view.pages == 1:
+        await ctx.send(embed=view.embed())
+    else:
+        view.message = await ctx.send(embed=view.embed(), view=view)
 
 
 @regime.command(name="add")
@@ -1303,19 +1383,37 @@ async def regime_points_reset(ctx, targets: commands.Greedy[Union[discord.Member
 
 
 async def start_new_quota(ctx):
+    """New week: quota progress AND points go back to 0 for everyone in the regime."""
+    rows = db.execute("SELECT user_id, base_nick FROM regime WHERE guild_id = ?", (ctx.guild.id,)).fetchall()
+    if not rows:
+        return await ctx.send("nobody in the regime.")
+
     now = time.time()
-    cur = db.execute(
-        "UPDATE regime SET period_start = ?, period_count = 0, reminded = 0 WHERE guild_id = ?",
+    db.execute(
+        "UPDATE regime SET period_start = ?, period_count = 0, reminded = 0, points = 0 WHERE guild_id = ?",
         (now, ctx.guild.id),
     )
+    db.execute("DELETE FROM regime_credits WHERE guild_id = ?", (ctx.guild.id,))
     db.commit()
-    if cur.rowcount == 0:
-        return await ctx.send("nobody in the regime.")
+
+    nick_fail = 0
+    async with ctx.typing():
+        for uid, base in rows:
+            member = ctx.guild.get_member(uid)
+            # only touch nicknames that actually carry a +N
+            if member and member.nick and re.search(r"\+\d+\s*$", member.nick):
+                if await set_nick_safe(ctx.guild, member, base, "new quota"):
+                    nick_fail += 1
+                await asyncio.sleep(0.3)
+
     end = int(now + REGIME_DAYS * 86400)
-    await ctx.send(
-        f"new quota started for {cur.rowcount} member{'s' if cur.rowcount != 1 else ''}. "
-        f"{REGIME_QUOTA} recruits by <t:{end}:R>."
+    msg = (
+        f"new quota started for {len(rows)} member{'s' if len(rows) != 1 else ''}. "
+        f"points reset to 0. {REGIME_QUOTA} recruits by <t:{end}:R>."
     )
+    if nick_fail:
+        msg += f"\ncouldn't update {nick_fail} nickname{'s' if nick_fail != 1 else ''}."
+    await ctx.send(msg)
 
 
 @bot.group(name="new", invoke_without_command=True)
@@ -1513,7 +1611,7 @@ async def help(ctx):
         "  ?regime remove @user\n"
         "  ?regime points add/remove @user/@role n\n"
         "  ?regime points reset [@user/@role]   (no target = everyone)\n"
-        "  ?new quota         fresh quota week for everyone\n"
+        "  ?new quota         new week: resets quota + points for everyone\n"
         "  ?regime exempt [@user/@role]   skip the quota (remove: ?regime exempt remove)\n"
         "  ?regime sync       import recruiters from +N nicknames\n"
         "  ?dmall <message>\n"
@@ -1589,6 +1687,11 @@ async def checkverify(ctx):
     if ticket_role:
         pingable = ticket_role.mentionable or me.guild_permissions.mention_everyone
         lines.append(f"{tick(pingable)} ticket role can be pinged (make it mentionable or give the bot Mention Everyone)")
+    blocked = [m for m in get_recruiters_all(g) if m.id == g.owner_id or m.top_role >= me.top_role]
+    lines.append(
+        f"{tick(not blocked)} recruiters the bot can't rename: {len(blocked)}"
+        + (" (" + ", ".join(m.display_name for m in blocked[:5]) + ")" if blocked else "")
+    )
     lines.append("note: nicknames can't be changed for the server owner or anyone above the bot's role.")
     await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
